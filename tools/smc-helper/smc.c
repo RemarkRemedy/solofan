@@ -9,10 +9,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <IOKit/IOKitLib.h>
 #include "smc.h"
 
 static io_connect_t g_conn = 0;
+
+static kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn);
+static kern_return_t setFanAuto(int fanNum, io_connect_t conn);
+static int resolveFanModeKey(int fanNum, char key[5], io_connect_t conn);
 
 #pragma mark - Helper Functions
 
@@ -187,6 +192,29 @@ kern_return_t SMCReadKey(UInt32Char_t key, SMCVal_t *val, io_connect_t conn)
     return kIOReturnSuccess;
 }
 
+kern_return_t SMCReadKeyAtIndex(UInt32 index, UInt32Char_t key, io_connect_t conn)
+{
+    SMCKeyData_t inputStructure;
+    SMCKeyData_t outputStructure;
+    kern_return_t result;
+
+    memset(&inputStructure, 0, sizeof(SMCKeyData_t));
+    memset(&outputStructure, 0, sizeof(SMCKeyData_t));
+    memset(key, 0, sizeof(UInt32Char_t));
+
+    inputStructure.data8 = SMC_CMD_READ_INDEX;
+    inputStructure.data32 = index;
+
+    result = SMCCall(KERNEL_INDEX_SMC, &inputStructure, &outputStructure, conn);
+    if (result != kIOReturnSuccess)
+    {
+        return result;
+    }
+
+    _ultostr(key, outputStructure.key);
+    return kIOReturnSuccess;
+}
+
 kern_return_t SMCWriteKey(SMCVal_t writeVal, io_connect_t conn)
 {
     kern_return_t result;
@@ -226,6 +254,24 @@ kern_return_t SMCWriteKey(SMCVal_t writeVal, io_connect_t conn)
     return kIOReturnSuccess;
 }
 
+kern_return_t SMCWriteKeyExplicit(const char *key, const char *dataType, UInt32 dataSize,
+                                  const unsigned char *bytes, io_connect_t conn)
+{
+    SMCKeyData_t inputStructure;
+    SMCKeyData_t outputStructure;
+
+    memset(&inputStructure, 0, sizeof(SMCKeyData_t));
+    memset(&outputStructure, 0, sizeof(SMCKeyData_t));
+
+    inputStructure.key = _strtoul((char *)key, 4, 16);
+    inputStructure.data8 = SMC_CMD_WRITE_BYTES;
+    inputStructure.keyInfo.dataSize = dataSize;
+    inputStructure.keyInfo.dataType = _strtoul((char *)dataType, 4, 16);
+    memcpy(inputStructure.bytes, bytes, dataSize);
+
+    return SMCCall(KERNEL_INDEX_SMC, &inputStructure, &outputStructure, conn);
+}
+
 #pragma mark - Fan Control Functions
 
 int getFanCount(io_connect_t conn)
@@ -263,30 +309,204 @@ float getFanMinSpeed(int fanNum, io_connect_t conn)
     return getFloatFromVal(val);
 }
 
-kern_return_t setFanMode(int fanNum, int mode, io_connect_t conn)
+static int resolveFanModeKey(int fanNum, char key[5], io_connect_t conn)
+{
+    const char *formats[] = { "F%dmd", "F%dMd" };
+
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+    {
+        SMCKeyData_keyInfo_t keyInfo;
+        snprintf(key, 5, formats[i], fanNum);
+        if (SMCGetKeyInfo(_strtoul(key, 4, 16), &keyInfo, conn) == kIOReturnSuccess &&
+            keyInfo.dataSize > 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static kern_return_t setFanMode(int fanNum, int mode, io_connect_t conn)
+{
+    char key[5];
+    if (!resolveFanModeKey(fanNum, key, conn))
+    {
+        return kIOReturnUnsupportedMode;
+    }
+
+    unsigned char byteValue[1] = { (UInt8)mode };
+    kern_return_t result = SMCWriteKeyExplicit(key, DATATYPE_UINT8, 1, byteValue, conn);
+    if (result == kIOReturnSuccess)
+    {
+        return result;
+    }
+
+    unsigned char shortValue[2] = { 0x00, (UInt8)mode };
+    return SMCWriteKeyExplicit(key, DATATYPE_UINT16, 2, shortValue, conn);
+}
+
+static kern_return_t setFanForceBits(int fanCount, int enabled, io_connect_t conn)
+{
+    if (fanCount <= 0 || fanCount > 16)
+    {
+        return kIOReturnBadArgument;
+    }
+
+    UInt16 mask = enabled ? (UInt16)((1u << fanCount) - 1u) : 0u;
+    unsigned char bytes[2] = { (unsigned char)((mask >> 8) & 0xFF), (unsigned char)(mask & 0xFF) };
+    return SMCWriteKeyExplicit("FS! ", DATATYPE_UINT16, 2, bytes, conn);
+}
+
+static int fanTargetMatches(int fanNum, int requestedSpeed, io_connect_t conn)
 {
     SMCVal_t val;
     char key[5];
-    sprintf(key, "F%dMd", fanNum);
-    
-    kern_return_t result = SMCReadKey(key, &val, conn);
-    if (result != kIOReturnSuccess)
+    sprintf(key, "F%dTg", fanNum);
+
+    if (SMCReadKey(key, &val, conn) != kIOReturnSuccess)
     {
-        // F{n}Md might not exist on some systems
-        return kIOReturnSuccess; // Not an error, just skip
+        return 0;
     }
-    
-    if (val.dataSize == 1)
-    {
-        val.bytes[0] = (UInt8)mode;
-        sprintf(val.key, "%s", key);
-        result = SMCWriteKey(val, conn);
-    }
-    
-    return result;
+
+    float actual = getFloatFromVal(val);
+    return actual >= 0 && abs((int)(actual + 0.5f) - requestedSpeed) <= 10;
 }
 
-kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
+static int allFanTargetsMatch(int fanCount, int requestedSpeed, io_connect_t conn)
+{
+    for (int i = 0; i < fanCount; i++)
+    {
+        if (!fanTargetMatches(i, requestedSpeed, conn))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int waitForAllFanTargets(int fanCount, int requestedSpeed, io_connect_t conn,
+                                int attempts, useconds_t delayUs)
+{
+    for (int attempt = 0; attempt < attempts; attempt++)
+    {
+        if (allFanTargetsMatch(fanCount, requestedSpeed, conn))
+        {
+            return 1;
+        }
+        usleep(delayUs);
+    }
+
+    return allFanTargetsMatch(fanCount, requestedSpeed, conn);
+}
+
+static kern_return_t writeAllFanTargets(int fanCount, int speed, io_connect_t conn)
+{
+    for (int i = 0; i < fanCount; i++)
+    {
+        kern_return_t result = setFanSpeed(i, speed, conn);
+        if (result != kIOReturnSuccess)
+        {
+            return result;
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+static kern_return_t setAllFansSpeed(int speed, io_connect_t conn)
+{
+    int fanCount = getFanCount(conn);
+    if (fanCount <= 0)
+    {
+        return kIOReturnNotFound;
+    }
+
+    kern_return_t result = setFanForceBits(fanCount, 1, conn);
+    if (result != kIOReturnSuccess)
+    {
+        fprintf(stderr, "Warning: failed to set FS! force bits: %08x\n", result);
+    }
+
+    for (int i = 0; i < fanCount; i++)
+    {
+        kern_return_t modeResult = setFanMode(i, 1, conn);
+        if (modeResult != kIOReturnSuccess)
+        {
+            fprintf(stderr, "Warning: failed to set F%dMd manual mode: %08x\n", i, modeResult);
+        }
+    }
+
+    usleep(20000);
+
+    result = writeAllFanTargets(fanCount, speed, conn);
+    if (result == kIOReturnSuccess && waitForAllFanTargets(fanCount, speed, conn, 20, 100000))
+    {
+        return kIOReturnSuccess;
+    }
+
+    usleep(20000);
+
+    for (int i = 0; i < fanCount; i++)
+    {
+        kern_return_t modeResult = setFanMode(i, 1, conn);
+        if (modeResult == kIOReturnSuccess)
+        {
+            usleep(10000);
+        }
+        result = setFanSpeed(i, speed, conn);
+        if (result != kIOReturnSuccess)
+        {
+            return result;
+        }
+    }
+
+    if (waitForAllFanTargets(fanCount, speed, conn, 20, 100000))
+    {
+        return kIOReturnSuccess;
+    }
+
+    result = setFanForceBits(fanCount, 1, conn);
+    if (result == kIOReturnSuccess)
+    {
+        usleep(20000);
+        result = writeAllFanTargets(fanCount, speed, conn);
+        if (result == kIOReturnSuccess && waitForAllFanTargets(fanCount, speed, conn, 20, 100000))
+        {
+            return kIOReturnSuccess;
+        }
+    }
+
+    fprintf(stderr, "Verification failed: requested %d RPM but target keys did not change.\n", speed);
+    return kIOReturnUnsupportedMode;
+}
+
+static kern_return_t setAllFansAuto(io_connect_t conn)
+{
+    int fanCount = getFanCount(conn);
+    if (fanCount <= 0)
+    {
+        return kIOReturnNotFound;
+    }
+
+    kern_return_t result = setFanForceBits(fanCount, 0, conn);
+    if (result != kIOReturnSuccess)
+    {
+        fprintf(stderr, "Warning: failed to clear FS! force bits: %08x\n", result);
+    }
+
+    for (int i = 0; i < fanCount; i++)
+    {
+        kern_return_t modeResult = setFanAuto(i, conn);
+        if (modeResult != kIOReturnSuccess)
+        {
+            fprintf(stderr, "Warning: failed to restore F%dMd auto mode: %08x\n", i, modeResult);
+        }
+    }
+
+    return kIOReturnSuccess;
+}
+
+static kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
 {
     SMCVal_t val;
     char key[5];
@@ -330,7 +550,7 @@ kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
     return result;
 }
 
-kern_return_t setFanAuto(int fanNum, io_connect_t conn)
+static kern_return_t setFanAuto(int fanNum, io_connect_t conn)
 {
     // Set fan mode back to automatic (0)
     return setFanMode(fanNum, 0, conn);
@@ -441,14 +661,56 @@ void writeKeyHex(const char *keyName, const char *hexValue, io_connect_t conn)
     }
 }
 
+void listKeys(const char *prefix, io_connect_t conn)
+{
+    SMCVal_t countVal;
+    UInt32Char_t key;
+    size_t prefixLen = prefix ? strlen(prefix) : 0;
+
+    if (SMCReadKey("#KEY", &countVal, conn) != kIOReturnSuccess)
+    {
+        fprintf(stderr, "Error: Cannot read #KEY count\n");
+        return;
+    }
+
+    UInt32 count = _strtoul((char *)countVal.bytes, countVal.dataSize, 10);
+    for (UInt32 i = 0; i < count; i++)
+    {
+        if (SMCReadKeyAtIndex(i, key, conn) != kIOReturnSuccess)
+        {
+            continue;
+        }
+
+        if (prefixLen > 0 && strncmp(key, prefix, prefixLen) != 0)
+        {
+            continue;
+        }
+
+        SMCKeyData_keyInfo_t keyInfo;
+        if (SMCGetKeyInfo(_strtoul(key, 4, 16), &keyInfo, conn) == kIOReturnSuccess)
+        {
+            char dataType[5];
+            _ultostr(dataType, keyInfo.dataType);
+            printf("%s\t%s\t%u\n", key, dataType, keyInfo.dataSize);
+        }
+        else
+        {
+            printf("%s\t?\t?\n", key);
+        }
+    }
+}
+
 void usage(const char *prog)
 {
     printf("SMC Fan Control Helper\n");
     printf("Usage:\n");
     printf("  %s info                     - Show fan information\n", prog);
+    printf("  %s keys [PREFIX]            - List SMC keys, optionally filtered by prefix\n", prog);
     printf("  %s read <KEY>               - Read SMC key\n", prog);
     printf("  %s set <FAN#> <RPM>         - Set fan target speed (forced mode)\n", prog);
+    printf("  %s setall <RPM>             - Set all fans to a target speed and verify it sticks\n", prog);
     printf("  %s auto <FAN#>              - Set fan back to automatic mode\n", prog);
+    printf("  %s autoall                  - Return all fans to automatic mode\n", prog);
     printf("  %s write <KEY> <HEXVALUE>   - Write raw hex to key\n", prog);
     printf("\n");
     printf("Examples:\n");
@@ -490,6 +752,10 @@ int main(int argc, char *argv[])
         }
         readKey(argv[2], g_conn);
     }
+    else if (strcmp(cmd, "keys") == 0)
+    {
+        listKeys(argc >= 3 ? argv[2] : NULL, g_conn);
+    }
     else if (strcmp(cmd, "set") == 0)
     {
         if (argc < 4)
@@ -527,6 +793,31 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
+    else if (strcmp(cmd, "setall") == 0)
+    {
+        if (argc < 3)
+        {
+            fprintf(stderr, "Error: specify target speed\n");
+            fprintf(stderr, "Usage: %s setall <RPM>\n", argv[0]);
+            SMCClose(g_conn);
+            return 1;
+        }
+
+        int speed = atoi(argv[2]);
+        printf("Setting all fans to %d RPM...\n", speed);
+        result = setAllFansSpeed(speed, g_conn);
+        if (result == kIOReturnSuccess)
+        {
+            printf("Success!\n");
+            printFanInfo(g_conn);
+        }
+        else
+        {
+            fprintf(stderr, "Error: Failed to set all fan speeds: %08x\n", result);
+            SMCClose(g_conn);
+            return 1;
+        }
+    }
     else if (strcmp(cmd, "auto") == 0)
     {
         if (argc < 3)
@@ -547,6 +838,22 @@ int main(int argc, char *argv[])
         else
         {
             fprintf(stderr, "Error: Failed to set fan mode: %08x\n", result);
+            SMCClose(g_conn);
+            return 1;
+        }
+    }
+    else if (strcmp(cmd, "autoall") == 0)
+    {
+        printf("Returning all fans to automatic mode...\n");
+        result = setAllFansAuto(g_conn);
+        if (result == kIOReturnSuccess)
+        {
+            printf("Success!\n");
+            printFanInfo(g_conn);
+        }
+        else
+        {
+            fprintf(stderr, "Error: Failed to restore automatic mode: %08x\n", result);
             SMCClose(g_conn);
             return 1;
         }

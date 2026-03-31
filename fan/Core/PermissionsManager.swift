@@ -3,88 +3,141 @@
 //  ffan
 //
 //  Created by mohamad on 11/1/2026.
-//  Manages installation of the helper tool
+//  Safe helper checks plus optional one-time trusted helper install.
 //
 
 import Foundation
-import Security
-import AppKit
 import Combine
+import AppKit
 
 class PermissionsManager: ObservableObject {
     static let shared = PermissionsManager()
-    
+
     @Published var isHelperInstalled = false
-    
-    private let helperPath = "/usr/local/bin/smc-helper"
-    private let sudoersPath = "/etc/sudoers.d/smc-fan-helper"
-    
+    @Published var isTrustedHelperInstalled = false
+    @Published var trustedHelperNeedsUpdate = false
+
+    private let trustedHelperPath = "/usr/local/bin/solofan-safe-helper"
+    private let trustedSudoersPath = "/etc/sudoers.d/solofan-safe-helper"
+
     private init() {
+        apply(installationState())
         checkInstallation()
     }
-    
+
+    var bundledHelperURL: URL? {
+        Bundle.main.url(forResource: "smc-helper", withExtension: nil)
+    }
+
+    var trustedHelperURL: URL {
+        URL(fileURLWithPath: trustedHelperPath)
+    }
+
     func checkInstallation() {
-        // Run on background thread
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            
-            let fileManager = FileManager.default
-            let helperExists = fileManager.fileExists(atPath: self.helperPath)
-            
-            if !helperExists {
-                DispatchQueue.main.async { self.isHelperInstalled = false }
-                return
-            }
-            
-            // If helper exists, assume it's installed (sudoers verification can be flaky from GUI apps)
-            // The actual passwordless sudo will be tested when FanController runs
+            guard let self else { return }
+            let state = self.installationState()
+
             DispatchQueue.main.async {
-                self.isHelperInstalled = true
+                self.apply(state)
             }
         }
     }
-    
-    private func verifySudoAccess() -> Bool {
-        // This check can fail from sandboxed GUI apps even when sudoers is correct
-        // So we just check if helper binary exists and trust the installation
-        return FileManager.default.fileExists(atPath: helperPath)
+
+    private struct InstallationState {
+        let helperInstalled: Bool
+        let trustedHelperInstalled: Bool
+        let trustedHelperNeedsUpdate: Bool
     }
-    
-    func installHelper(completion: @escaping (Bool, String?) -> Void) {
-        // 1. Locate the helper in the App Bundle
-        guard let bundledHelperURL = Bundle.main.url(forResource: "smc-helper", withExtension: nil) else {
-            completion(false, "App Bundle missing smc-helper. Re-build app.")
+
+    private func installationState() -> InstallationState {
+        let helperExists = bundledHelperURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let trustedHelperExists = FileManager.default.fileExists(atPath: trustedHelperPath)
+        let trustedSudoersExists = FileManager.default.fileExists(atPath: trustedSudoersPath)
+        let trustedMatchesBundled = trustedHelperExists && helperExists && trustedHelperMatchesBundled()
+        let trustedExists = trustedHelperExists && trustedSudoersExists && trustedMatchesBundled
+
+        return InstallationState(
+            helperInstalled: helperExists,
+            trustedHelperInstalled: trustedExists,
+            trustedHelperNeedsUpdate: trustedHelperExists && trustedSudoersExists && !trustedMatchesBundled
+        )
+    }
+
+    private func apply(_ state: InstallationState) {
+        isHelperInstalled = state.helperInstalled
+        isTrustedHelperInstalled = state.trustedHelperInstalled
+        trustedHelperNeedsUpdate = state.trustedHelperNeedsUpdate
+    }
+
+    func installTrustedHelper(completion: @escaping (Bool, String?) -> Void) {
+        guard let bundledHelperURL = bundledHelperURL else {
+            completion(false, "Bundled smc-helper is missing. Rebuild the app first.")
             return
         }
-        
-        let bundledPath = bundledHelperURL.path
-        
-        // 2. Construct the installation script
-        // We handle everything in one sudo shell script for atomicity
-        let script = """
-        do shell script "mkdir -p /usr/local/bin && cp -f '\(bundledPath)' '\(helperPath)' && chown root:wheel '\(helperPath)' && chmod 755 '\(helperPath)' && mkdir -p /etc/sudoers.d && echo '%admin ALL=(root) NOPASSWD: \(helperPath)' > '\(sudoersPath)' && chmod 440 '\(sudoersPath)' && chown root:wheel '\(sudoersPath)'" with administrator privileges
+
+        let helperPath = bundledHelperURL.path
+        let sudoersLine = "%admin ALL=(root) NOPASSWD: \(trustedHelperPath)"
+        let command = """
+        mkdir -p /usr/local/bin /etc/sudoers.d && \
+        cp -f \(shellEscape(helperPath)) \(shellEscape(trustedHelperPath)) && \
+        chown root:wheel \(shellEscape(trustedHelperPath)) && \
+        chmod 755 \(shellEscape(trustedHelperPath)) && \
+        printf %s\\\\n \(shellEscape(sudoersLine)) > \(shellEscape(trustedSudoersPath)) && \
+        chown root:wheel \(shellEscape(trustedSudoersPath)) && \
+        chmod 440 \(shellEscape(trustedSudoersPath))
         """
-        
-        // 3. Execute
-        DispatchQueue.global(qos: .userInitiated).async {
-             var error: NSDictionary?
-             if let scriptObject = NSAppleScript(source: script) {
-                 _ = scriptObject.executeAndReturnError(&error)
-                 
-                 DispatchQueue.main.async {
-                     if let error = error {
-                         let msg = error["NSAppleScriptErrorMessage"] as? String ?? "Unknown error"
-                         completion(false, msg)
-                     } else {
-                         self.checkInstallation() // Refresh state
-                         completion(true, nil)
-                     }
-                 }
-             } else {
-                 DispatchQueue.main.async {
-                     completion(false, "Failed to create installation script")
-                 }
-             }
+
+        runPrivileged(command: command) { [weak self] success, error in
+            self?.checkInstallation()
+            completion(success, error)
         }
+    }
+
+    func runPrivileged(command: String, completion: @escaping (Bool, String?) -> Void) {
+        let scriptSource = "do shell script \(appleScriptString(command)) with administrator privileges"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var error: NSDictionary?
+            if let scriptObject = NSAppleScript(source: scriptSource) {
+                _ = scriptObject.executeAndReturnError(&error)
+
+                DispatchQueue.main.async {
+                    if let error = error {
+                        let message = error["NSAppleScriptErrorMessage"] as? String ?? "Unknown authorization error"
+                        completion(false, message)
+                    } else {
+                        completion(true, nil)
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    completion(false, "Failed to create authorization script")
+                }
+            }
+        }
+    }
+
+    private func shellEscape(_ string: String) -> String {
+        "'" + string.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func appleScriptString(_ string: String) -> String {
+        let escaped = string
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private func trustedHelperMatchesBundled() -> Bool {
+        guard
+            let bundledHelperURL,
+            let bundledData = try? Data(contentsOf: bundledHelperURL),
+            let trustedData = try? Data(contentsOf: trustedHelperURL)
+        else {
+            return false
+        }
+
+        return bundledData == trustedData
     }
 }

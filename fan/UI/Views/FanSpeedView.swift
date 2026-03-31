@@ -106,9 +106,20 @@ struct FanSpeedView: View {
                         }
                         isApplying = false
                     }
+                    .onChange(of: viewModel.controlMode) { _, newMode in
+                        guard newMode != .manual else { return }
+                        debounceTask?.cancel()
+                        debounceTask = nil
+                        isApplying = false
+                    }
                     .task {
                         // Initialize localSpeed after view is set up (safer than onAppear)
                         localSpeed = Double(max(Int(sliderMin), min(Int(sliderMax), viewModel.manualSpeed)))
+                    }
+                    .onDisappear {
+                        debounceTask?.cancel()
+                        debounceTask = nil
+                        isApplying = false
                     }
                     
                     // Labels
@@ -137,41 +148,88 @@ struct FanSpeedView: View {
                             .foregroundColor(.secondary)
                     }
                 }
-            } else {
-                // Auto mode indicator
-                HStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.green.opacity(0.15))
-                            .frame(width: 32, height: 32)
+            } else if viewModel.controlMode == .automatic {
+                VStack(spacing: 10) {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.green.opacity(0.15))
+                                .frame(width: 32, height: 32)
+                            
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.system(size: 14))
+                                .foregroundColor(.green)
+                        }
                         
-                        Image(systemName: "waveform.path.ecg")
-                            .font(.system(size: 14))
-                            .foregroundColor(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Auto Control")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.primary)
+                            Text(viewModel.autoStateTitle + autoDelaySuffix)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.green.opacity(0.85))
+                            Text(viewModel.autoStateDetail)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                        
+                        Spacer()
+                        
+                        Image(systemName: "bolt.shield.fill")
+                            .foregroundColor(.green.opacity(0.75))
+                            .font(.system(size: 16))
                     }
                     
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Automatic Control")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.primary)
-                        Text("Speed adjusts with temperature")
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
+                    HStack(spacing: 12) {
+                        autoMetric(title: "State", value: viewModel.autoStateTitle)
+                        autoMetric(title: "Filtered", value: filteredTemperatureText)
+                        autoMetric(title: "Target", value: autoTargetText)
+                        autoMetric(title: "Baseline", value: "\(viewModel.autoBaselineSpeed)")
+                        autoMetric(title: "Delay", value: delayMetricText)
                     }
-                    
-                    Spacer()
-                    
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundColor(.green.opacity(0.6))
-                        .font(.system(size: 16))
                 }
                 .padding(10)
                 .background(Color.green.opacity(0.08))
+                .cornerRadius(10)
+            } else {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.12))
+                            .frame(width: 32, height: 32)
+
+                        Image(systemName: "gearshape.2.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("System Control")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text("macOS controls the fans with no background writes from this app.")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer()
+
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundColor(.secondary.opacity(0.7))
+                        .font(.system(size: 16))
+                }
+                .padding(10)
+                .background(Color.secondary.opacity(0.08))
                 .cornerRadius(10)
             }
         }
         .padding(14)
         .liquidGlass()
+        .onDisappear {
+            debounceTask?.cancel()
+            debounceTask = nil
+            isApplying = false
+        }
     }
     
     // Safe percentage calculation
@@ -181,6 +239,41 @@ struct FanSpeedView: View {
             return 0
         }
         return max(0, min(1, percent))
+    }
+
+    private var filteredTemperatureText: String {
+        guard let filtered = viewModel.filteredTemperature else { return "--" }
+        return String(format: "%.1f°C", filtered)
+    }
+
+    private var autoTargetText: String {
+        let target = viewModel.autoTargetSpeed
+        return target > 0 ? "\(target)" : "--"
+    }
+
+    private var autoDelaySuffix: String {
+        guard viewModel.autoDelayRemainingSeconds > 0 else { return "" }
+        return " · \(viewModel.autoDelayRemainingSeconds)s"
+    }
+
+    private var delayMetricText: String {
+        if viewModel.autoDelayRemainingSeconds > 0 {
+            return "\(viewModel.autoDelayRemainingSeconds)s"
+        }
+        return "\(Int(viewModel.autoHighRampDelay))s"
+    }
+
+    @ViewBuilder
+    private func autoMetric(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(.primary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -215,7 +308,6 @@ struct SpeedGauge: View {
                     style: StrokeStyle(lineWidth: 5, lineCap: .round)
                 )
                 .rotationEffect(.degrees(-90))
-                .animation(.easeInOut(duration: 0.4), value: safePercentage)
             
             // Center content
             VStack(spacing: 0) {

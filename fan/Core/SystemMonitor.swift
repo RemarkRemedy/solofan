@@ -112,8 +112,14 @@ class SystemMonitor: ObservableObject {
     
     private var smcConnection: io_connect_t = 0
     private var monitoringTimer: Timer?
-    private let monitoringInterval: TimeInterval = 2.0
+    private var monitoringInterval: TimeInterval = UserDefaultsManager.shared.monitoringInterval
+    private let ismcRefreshInterval: TimeInterval = 15.0
+    private let freshTelemetryISMCRefreshInterval: TimeInterval = 2.0
     private var keyInfoCache: [UInt32: SMCKeyData_keyInfo_t] = [:]
+    private var cachedISMCURL: URL?
+    private var cachedISMCReading = TemperatureReading(cpu: nil, gpu: nil)
+    private var lastISMCAttemptAt: Date = .distantPast
+    private var preferFreshTelemetry = false
     
     // Temperature sensor keys - ordered by priority
     // TC0P = CPU Proximity, TC0E/TC0F = CPU Core, TCXC = CPU Core (Apple Silicon)
@@ -220,7 +226,6 @@ class SystemMonitor: ObservableObject {
             // Validate dataSize to avoid corrupt/out-of-range values
             let dataSize = output.keyInfo.dataSize
             if dataSize == 0 || dataSize > 32 {
-                print("SMC: Invalid dataSize (\(dataSize)) for key \(key)")
                 return nil
             }
             keyInfoCache[keyCode] = output.keyInfo
@@ -234,11 +239,11 @@ class SystemMonitor: ObservableObject {
     
     func startMonitoring() {
         guard openSMCConnection() else {
-            print("SMC: Cannot start monitoring - no connection")
             return
         }
         
         stopMonitoring()
+        monitoringInterval = UserDefaultsManager.shared.monitoringInterval
         isMonitoring = true
         
         // Initial read
@@ -247,20 +252,49 @@ class SystemMonitor: ObservableObject {
         // Detect number of fans
         detectFans()
         
-        // Start periodic timer
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.monitoringTimer = Timer.scheduledTimer(withTimeInterval: self.monitoringInterval, repeats: true) { [weak self] _ in
-                self?.updateReadings()
-            }
-            RunLoop.current.add(self.monitoringTimer!, forMode: .common)
-        }
+        scheduleMonitoringTimer()
     }
     
     func stopMonitoring() {
         monitoringTimer?.invalidate()
         monitoringTimer = nil
         isMonitoring = false
+    }
+
+    func setMonitoringInterval(_ interval: TimeInterval) {
+        let clampedInterval = min(max(interval, 0.5), 5.0)
+        guard abs(clampedInterval - monitoringInterval) > 0.001 else { return }
+
+        monitoringInterval = clampedInterval
+
+        guard isMonitoring else { return }
+        scheduleMonitoringTimer()
+    }
+
+    func refreshReadings() {
+        guard openSMCConnection() else { return }
+        updateReadings()
+        detectFans()
+    }
+
+    func setPreferFreshTelemetry(_ enabled: Bool) {
+        preferFreshTelemetry = enabled
+        if enabled {
+            lastISMCAttemptAt = .distantPast
+        }
+    }
+
+    private func scheduleMonitoringTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+
+            self.monitoringTimer?.invalidate()
+            let timer = Timer(timeInterval: self.monitoringInterval, repeats: true) { [weak self] _ in
+                self?.updateReadings()
+            }
+            self.monitoringTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
     }
     
     // MARK: - Fan Detection
@@ -278,7 +312,6 @@ class SystemMonitor: ObservableObject {
         
         DispatchQueue.main.async {
             self.numberOfFans = count
-            print("SMC: Detected \(count) fan(s)")
         }
     }
     
@@ -314,6 +347,16 @@ class SystemMonitor: ObservableObject {
                 if let temp = self.readSMCTemperature(key: key), temp > 0 && temp < 150 {
                     gpuTemp = temp
                     break
+                }
+            }
+
+            if cpuTemp == nil || gpuTemp == nil {
+                let fallback = self.readISMCReadings()
+                if cpuTemp == nil {
+                    cpuTemp = fallback.cpu
+                }
+                if gpuTemp == nil {
+                    gpuTemp = fallback.gpu
                 }
             }
             
@@ -490,7 +533,6 @@ class SystemMonitor: ObservableObject {
             keyInfo = output.keyInfo
             // Validate keyInfo.dataSize
             if keyInfo.dataSize == 0 || keyInfo.dataSize > 32 {
-                print("SMC: Invalid keyInfo.dataSize (\(keyInfo.dataSize)) for key \(key)")
                 return nil
             }
             keyInfoCache[keyCode] = keyInfo
@@ -521,7 +563,6 @@ class SystemMonitor: ObservableObject {
         
         // Validate data size before parsing
         if keyInfo.dataSize == 0 || keyInfo.dataSize > 32 {
-            print("SMC: Invalid read size \(keyInfo.dataSize) for key \(key)")
             return nil
         }
         
@@ -544,7 +585,6 @@ class SystemMonitor: ObservableObject {
     
     func writeSMCKey(_ key: String, value: Double) -> Bool {
         guard smcConnection != 0 else {
-            print("SMC Write: No connection")
             return false
         }
         
@@ -568,7 +608,6 @@ class SystemMonitor: ObservableObject {
         )
         
         guard result == kIOReturnSuccess && output.result == 0 else {
-            print("SMC Write: Failed to get key info for \(key)")
             return false
         }
         
@@ -600,7 +639,6 @@ class SystemMonitor: ObservableObject {
                     }
                 }
             } else {
-                print("SMC Write: flt type but size is \(keyInfo.dataSize)")
                 return false
             }
             
@@ -657,7 +695,6 @@ class SystemMonitor: ObservableObject {
                 input.bytes.0 = UInt8((intVal >> 8) & 0xFF)
                 input.bytes.1 = UInt8(intVal & 0xFF)
             } else {
-                print("SMC Write: Unknown type \(stringFrom(fourCharCode: keyInfo.dataType))")
                 return false
             }
         }
@@ -676,10 +713,8 @@ class SystemMonitor: ObservableObject {
         
         // Note: result might be kIOReturnNotPrivileged if not root
         if result == kIOReturnSuccess {
-            print("SMC Write: Successfully wrote \(key) = \(value)")
             return true
         } else {
-            print("SMC Write: Failed to write \(key): \(describeIOReturn(result))")
             return false
         }
     }
@@ -715,9 +750,84 @@ class SystemMonitor: ObservableObject {
                 }
             }
         } catch {
-            print("Powermetrics error: \(error)")
         }
         
+        return nil
+    }
+
+    private func readISMCReadings() -> TemperatureReading {
+        let now = Date()
+        let refreshInterval = preferFreshTelemetry ? freshTelemetryISMCRefreshInterval : ismcRefreshInterval
+        if now.timeIntervalSince(lastISMCAttemptAt) < refreshInterval {
+            return cachedISMCReading
+        }
+        lastISMCAttemptAt = now
+
+        guard let ismcURL = resolveISMCURL() else {
+            cachedISMCReading = TemperatureReading(cpu: nil, gpu: nil)
+            return cachedISMCReading
+        }
+
+        let process = Process()
+        process.executableURL = ismcURL
+        process.arguments = ["temp", "-o", "json"]
+
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = Pipe()
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            cachedISMCReading = TemperatureReading(cpu: nil, gpu: nil)
+            return cachedISMCReading
+        }
+
+        guard process.terminationStatus == 0 else {
+            cachedISMCReading = TemperatureReading(cpu: nil, gpu: nil)
+            return cachedISMCReading
+        }
+
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
+            cachedISMCReading = TemperatureReading(cpu: nil, gpu: nil)
+            return cachedISMCReading
+        }
+
+        var cpuValues: [Double] = []
+        var gpuValues: [Double] = []
+
+        for (name, sensor) in json {
+            guard let quantity = sensor["quantity"] as? Double else { continue }
+            let lower = name.lowercased()
+            if lower.contains("cpu") {
+                cpuValues.append(quantity)
+            } else if lower.contains("gpu") {
+                gpuValues.append(quantity)
+            }
+        }
+
+        cachedISMCReading = TemperatureReading(cpu: cpuValues.max(), gpu: gpuValues.max())
+        return cachedISMCReading
+    }
+
+    private func resolveISMCURL() -> URL? {
+        if let cachedISMCURL, FileManager.default.isExecutableFile(atPath: cachedISMCURL.path) {
+            return cachedISMCURL
+        }
+
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "ismc", withExtension: nil),
+            URL(fileURLWithPath: "/opt/homebrew/bin/ismc"),
+            URL(fileURLWithPath: "/usr/local/bin/ismc")
+        ]
+
+        for candidate in candidates.compactMap({ $0 }) where FileManager.default.isExecutableFile(atPath: candidate.path) {
+            cachedISMCURL = candidate
+            return candidate
+        }
+
         return nil
     }
 }

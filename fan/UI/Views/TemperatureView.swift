@@ -103,7 +103,6 @@ struct TemperatureView: View {
                                 )
                             )
                             .frame(width: calculatedWidth, height: 4)
-                            .animation(.easeInOut(duration: 0.3), value: temp)
                     }
                 }
             }
